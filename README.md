@@ -32,10 +32,26 @@ DATA_DIR=./data PORT=8080 python3 -m logarchive.app
 
 | 区域 | 操作 |
 | --- | --- |
-| 当前状态 | 生效字典、段数、压缩前后体积、待换版数量、后台工作状态、最近失败原因（可一键重试） |
+| 当前状态 | 生效字典、段数、回收站占用、压缩前后体积、待换版数量、后台工作状态、最近失败原因（可一键重试） |
 | 压缩字典 | 上传 ≤ 32 KiB 的字典（可勾选“立即启用”）、启用某个版本、删除不再被引用的版本 |
 | 上传日志段 | 多选或拖入文件，逐个上传并显示进度与结果，每个文件分配一个段号 |
-| 归档段 | 分页列表：段号、文件名、原始/压缩大小、所用字典、换版状态；按段号下载原文 |
+| 归档段 | 分页列表：段号、文件名、原始/压缩大小、所用字典、换版状态；按段号下载原文；逐段移入回收站 |
+| 回收站 | 查看被移入的段（保留原段号与原文），按原段号恢复，或彻底删除 |
+
+### 回收站语义
+
+- **移入**：段立即从常规列表消失，新发起的下载返回 `409 segment_in_trash`
+  （在重压进行中移入同样适用）。段号不回收、blob 不删除。
+- **暂停重压**：在回收站里的段不参与后台重压；换版也不会给它排队。仍有
+  回收站中的段引用某字典时，该字典同样不能删除（`409 dictionary_in_use`）。
+- **恢复**：段按**原段号**回到常规列表并可立即下载原文。若它记录的字典已不
+  是生效版本，恢复时自动重新排队换版。
+- **重压任务隔离**：移入前已被 worker 领取（`running`）的重压任务，其更新都
+  带段号 + 领取令牌双重条件；移入使行离开 `running` 状态，因此该任务的提交
+  必然落空，即使段随后已恢复也改不到它，生成的半成品 blob 会被丢弃。
+- **彻底删除**：仅回收站中的段可彻底删除，元数据与 blob 一并移除；重启后仍然
+  不可读（段号依旧不复用）。删除是“先提交元数据、后 unlink blob”，崩溃留下的
+  无引用 blob 由服务启动时的孤儿清理回收。
 
 命令行客户端（便于脚本化核对）：
 
@@ -45,6 +61,10 @@ python3 -m logarchive.cli dict-upload access-v2.dict --name v2 --activate
 python3 -m logarchive.cli upload seg-0001.log seg-0002.log
 python3 -m logarchive.cli segments --limit 20
 python3 -m logarchive.cli download 42 --out /tmp/restored.log
+python3 -m logarchive.cli trash 42          # 移入回收站
+python3 -m logarchive.cli trash-list        # 查看回收站
+python3 -m logarchive.cli restore 42        # 按原段号恢复
+python3 -m logarchive.cli purge 42          # 彻底删除（须先移入回收站）
 python3 -m logarchive.cli wait
 ```
 
@@ -105,11 +125,15 @@ python3 -m logarchive.cli wait
 | POST | `/api/dictionaries` | `multipart/form-data`：`dictionary`（文件，≤32 KiB）、`name`（可选）、`activate=1`（可选） |
 | POST | `/api/dictionaries/{id}/activate` | 启用 |
 | DELETE | `/api/dictionaries/{id}` | 删除（生效中或仍被引用时 409） |
-| GET | `/api/segments?limit=&offset=` | 分页列出段 |
-| GET | `/api/segments/{n}` | 单段元数据 |
+| GET | `/api/segments?limit=&offset=` | 分页列出**未在回收站**的段 |
+| GET | `/api/trash?limit=&offset=` | 分页列出回收站中的段 |
+| GET | `/api/segments/{n}` | 单段元数据（含 `in_trash`、`trashed_at`） |
 | POST | `/api/segments` | `multipart/form-data`：`file`；可选头 `X-Content-SHA256` 校验 |
-| GET | `/api/segments/{n}/download` | 按段号下载原文，响应头带 `X-Segment-Sha256`；支持单区间 `Range` |
-| POST | `/api/recompression/retry` | JSON `{"segment": n}` 重排单段；空 body 重排全部 `pending`/`failed` |
+| GET | `/api/segments/{n}/download` | 按段号下载原文，响应头带 `X-Segment-Sha256`；支持单区间 `Range`；回收站中的段返回 `409 segment_in_trash` |
+| POST | `/api/segments/{n}/trash` | 移入回收站（幂等；正在重压的段也会被移出常规列表并暂停） |
+| POST | `/api/segments/{n}/restore` | 按原段号恢复；字典已换版时重新排队重压 |
+| DELETE | `/api/segments/{n}/trash` | 彻底删除（仅回收站中的段，否则 `409 segment_not_trashed`） |
+| POST | `/api/recompression/retry` | JSON `{"segment": n}` 重排单段；空 body 重排全部 `pending`/`failed`（回收站中的段跳过） |
 
 错误响应统一为 `{"error": {"code": "...", "message": "...", "details": {...}}}`。
 
@@ -131,11 +155,14 @@ python3 -m logarchive.cli wait
 
 ```
 /data
-├── archive.sqlite3      # 段与字典元数据（WAL）
+├── archive.sqlite3      # 段与字典元数据（WAL）；segments.trashed_at 标记回收站
 ├── blobs/<uuid>.deflate # 段本体，raw DEFLATE
 ├── dictionaries/<id>.dict
 └── tmp/                 # 上传/下载/转换的临时文件，启动时清空
 ```
+
+旧版本数据库首次启动时会自动迁移：为 `segments` 补上 `trashed_at` 列与
+`segments_trashed` 索引，无需手工处理。
 
 ## 已知限制
 
@@ -150,12 +177,15 @@ python3 -m logarchive.cli wait
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v        # 37 个用例：服务层 + HTTP 层
+python3 -m unittest discover -s tests -v        # 57 个用例：服务层 + HTTP 层（含回收站）
 python3 scripts/acceptance_walkthrough.py --url http://localhost:8080
 python3 scripts/interruption_test.py            # 自带服务进程，SIGKILL 中断后续转
+python3 scripts/trash_interruption_test.py      # 重压期间移入回收站，SIGKILL 后重启核对
 ```
 
 `scripts/acceptance_walkthrough.py` 会真实地在上传进行到一半时激活新字典，然后
 核对每个段按段号下载的字节是否与原文件完全一致、字典删除规则是否符合预期；
 加 `--restart-cmd "<command>"` 或 `--docker` 还会在待换版队列非空时重启服务并
-验证续转。
+验证续转。`scripts/trash_interruption_test.py` 则在重压进行中把段移入回收站、
+留下一个模拟崩溃的半成品 blob 后 SIGKILL 服务，验证重启后孤儿文件被回收、
+回收站状态保持、恢复后仍能按原段号取回逐字节一致的原文。

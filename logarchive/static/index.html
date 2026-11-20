@@ -36,6 +36,11 @@
         <span class="metric-note" id="m-bytes"></span>
       </div>
       <div class="metric">
+        <span class="metric-label">回收站</span>
+        <span class="metric-value" id="m-trash">0</span>
+        <span class="metric-note" id="m-trash-bytes"></span>
+      </div>
+      <div class="metric">
         <span class="metric-label">待换版</span>
         <span class="metric-value" id="m-backlog">0</span>
         <span class="metric-note" id="m-states"></span>
@@ -130,6 +135,27 @@
       <button class="ghost" id="prev-page">上一页</button>
       <span id="page-info"></span>
       <button class="ghost" id="next-page">下一页</button>
+    </div>
+  </section>
+
+  <section class="panel" id="trash-panel">
+    <div class="panel-head">
+      <h2>回收站 <span class="badge" id="trash-count-badge">0</span></h2>
+      <div class="actions">
+        <button class="ghost" id="trash-refresh-btn">刷新</button>
+      </div>
+    </div>
+    <p class="hint">暂时用不到的段可逐段移入回收站：常规列表与下载会立即拒绝，后台重压暂停，但段号与原文保留，可按原段号恢复。彻底删除后重启仍不可读。</p>
+    <div class="table-wrap">
+      <table class="table" id="trash-table">
+        <thead>
+          <tr>
+            <th>段号</th><th>文件名</th><th>原始大小</th><th>压缩后</th>
+            <th>字典</th><th>移入时间</th><th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
     </div>
   </section>
 </main>

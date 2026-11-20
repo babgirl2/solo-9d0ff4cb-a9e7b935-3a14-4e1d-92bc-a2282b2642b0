@@ -192,6 +192,39 @@ def cmd_segments(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_trash_list(args: argparse.Namespace) -> int:
+    data = _json(args, "GET", f"/api/trash?limit={args.limit}&offset={args.offset}")
+    for item in data["items"]:
+        print(
+            f"#{item['number']:<5} {item['filename']:<30} "
+            f"dict={item['dictionary_name'] or '-':<12} "
+            f"trashed_at={item['trashed_at']} orig={item['original_size']}"
+        )
+    print(f"total={data['total']}")
+    return 0
+
+
+def cmd_trash(args: argparse.Namespace) -> int:
+    print(json.dumps(_json(args, "POST", f"/api/segments/{args.number}/trash"),
+                     indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    print(json.dumps(_json(args, "POST", f"/api/segments/{args.number}/restore"),
+                     indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_purge(args: argparse.Namespace) -> int:
+    status, _, raw = _request(args, "DELETE", f"/api/segments/{args.number}/trash")
+    if status >= 400:
+        print(f"HTTP {status}: {raw.decode('utf-8', 'replace')}", file=sys.stderr)
+        return 1
+    print(f"segment #{args.number} permanently purged")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="log archive client")
     parser.add_argument("--url", default=os.environ.get("ARCHIVE_URL", "http://127.0.0.1:8080"))
@@ -219,6 +252,23 @@ def build_parser() -> argparse.ArgumentParser:
     segments.add_argument("--limit", type=int, default=50)
     segments.add_argument("--offset", type=int, default=0)
     segments.set_defaults(func=cmd_segments)
+
+    trash_list = sub.add_parser("trash-list", help="list segments in the recycle bin")
+    trash_list.add_argument("--limit", type=int, default=50)
+    trash_list.add_argument("--offset", type=int, default=0)
+    trash_list.set_defaults(func=cmd_trash_list)
+
+    trash = sub.add_parser("trash", help="move a segment into the recycle bin")
+    trash.add_argument("number", type=int)
+    trash.set_defaults(func=cmd_trash)
+
+    restore = sub.add_parser("restore", help="restore a segment from the recycle bin")
+    restore.add_argument("number", type=int)
+    restore.set_defaults(func=cmd_restore)
+
+    purge = sub.add_parser("purge", help="permanently delete a trashed segment")
+    purge.add_argument("number", type=int)
+    purge.set_defaults(func=cmd_purge)
 
     up = sub.add_parser("upload")
     up.add_argument("files", nargs="+")

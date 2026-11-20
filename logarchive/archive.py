@@ -39,6 +39,16 @@ class ConflictError(Exception):
         self.details = details or {}
 
 
+class SegmentInTrashError(ConflictError):
+    def __init__(self, number: int):
+        super().__init__(
+            f"segment {number} is in the recycle bin; restore it before downloading",
+            code="segment_in_trash",
+            details={"segment": number},
+        )
+        self.number = number
+
+
 class ValidationError(Exception):
     pass
 
@@ -109,7 +119,7 @@ class ArchiveService:
                    SET recompress_state = 'pending',
                        recompress_token = NULL,
                        recompress_next_at = 0
-                 WHERE recompress_state = 'running'
+                 WHERE recompress_state = 'running' AND trashed_at IS NULL
                 """
             ).rowcount
             retried = conn.execute(
@@ -119,7 +129,7 @@ class ArchiveService:
                        recompress_token = NULL,
                        recompress_attempts = 0,
                        recompress_next_at = 0
-                 WHERE recompress_state = 'failed'
+                 WHERE recompress_state = 'failed' AND trashed_at IS NULL
                 """
             ).rowcount
         if interrupted:
@@ -221,6 +231,7 @@ class ArchiveService:
                 SELECT * FROM segments
                  WHERE recompress_state = 'pending'
                    AND recompress_next_at <= ?
+                   AND trashed_at IS NULL
                    AND (dictionary_id IS NULL OR dictionary_id != ?)
                  ORDER BY number
                  LIMIT ?
@@ -273,6 +284,18 @@ class ArchiveService:
         try:
             with self.db.read() as conn:
                 active = self._active_dictionary(conn)
+                live = conn.execute(
+                    "SELECT trashed_at FROM segments WHERE number = ?", (number,)
+                ).fetchone()
+            if not live or live["trashed_at"] is not None:
+                # The segment was moved to the recycle bin (or purged) after
+                # this job was claimed.  The claimed token no longer matches any
+                # running row, so nothing else has to be undone.
+                log.info(
+                    "recompression of segment %d skipped: segment is no longer active",
+                    number,
+                )
+                return
             if not active:
                 self._requeue_claimed([row])
                 return
@@ -323,7 +346,15 @@ class ArchiveService:
             committed = False
             with self.db.write() as conn:
                 current = self._active_dictionary(conn)
-                if not current or current["id"] != target_id:
+                live = conn.execute(
+                    "SELECT trashed_at FROM segments WHERE number = ?", (number,)
+                ).fetchone()
+                if not live or live["trashed_at"] is not None:
+                    # Trashed or purged while the conversion was running.  The
+                    # token-guarded updates below cannot match the row anyway;
+                    # the freshly built blob is discarded afterwards.
+                    pass
+                elif not current or current["id"] != target_id:
                     conn.execute(
                         """
                         UPDATE segments
@@ -374,7 +405,8 @@ class ArchiveService:
                 storage.remove_quietly(final_blob)
                 new_blob_path = None
                 log.info(
-                    "segment %d recompression abandoned; dictionary changed mid-flight",
+                    "segment %d recompression abandoned before commit "
+                    "(recycled, purged, or dictionary changed mid-flight)",
                     number,
                 )
         except Exception as exc:
@@ -548,6 +580,8 @@ class ArchiveService:
                 # Every segment that is not using the new dictionary becomes a
                 # recompression candidate.  Running jobs are re-queued, and the
                 # worker notices that its in-flight target is no longer active.
+                # Segments resting in the recycle bin are left alone: their
+                # recompression is paused until they are restored.
                 conn.execute(
                     """
                     UPDATE segments
@@ -556,7 +590,8 @@ class ArchiveService:
                            recompress_attempts = 0,
                            recompress_next_at = 0,
                            recompress_error = NULL
-                     WHERE dictionary_id IS NULL OR dictionary_id != ?
+                     WHERE (dictionary_id IS NULL OR dictionary_id != ?)
+                       AND trashed_at IS NULL
                     """,
                     (dictionary_id,),
                 )
@@ -589,6 +624,167 @@ class ArchiveService:
             conn.execute("DELETE FROM dictionaries WHERE id = ?", (dictionary_id,))
         storage.remove_quietly(self.dict_dir / f"{dictionary_id}.dict")
         log.info("deleted dictionary %s", dictionary_id)
+
+    # --------------------------------------------------------------- recycle bin
+
+    def trash_segment(self, number: int) -> dict[str, Any]:
+        """Move a segment into the recycle bin.
+
+        The blob is kept and the segment number is not reused.  Any queued
+        recompression is cancelled; a job that was already claimed keeps its
+        token, and every token-guarded update it attempts afterwards fails
+        because the row is no longer in the ``running`` state, so it can never
+        modify a trashed (or later restored) segment.
+        """
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT number, recompress_state FROM segments WHERE number = ?",
+                (number,),
+            ).fetchone()
+            if not row:
+                raise NotFoundError("segment not found")
+            if row["recompress_state"] == "running":
+                # The job is in flight; leave its token in place so the worker
+                # cannot touch the row via its token-guarded statements.
+                cur = conn.execute(
+                    """
+                    UPDATE segments
+                       SET recompress_state = NULL,
+                           recompress_attempts = 0,
+                           recompress_next_at = 0,
+                           recompress_error = NULL,
+                           trashed_at = ?
+                     WHERE number = ? AND trashed_at IS NULL
+                    """,
+                    (utc_now(), number),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE segments
+                       SET recompress_state = NULL,
+                           recompress_token = NULL,
+                           recompress_attempts = 0,
+                           recompress_next_at = 0,
+                           recompress_error = NULL,
+                           trashed_at = ?
+                     WHERE number = ? AND trashed_at IS NULL
+                    """,
+                    (utc_now(), number),
+                )
+        if not cur.rowcount:
+            # Idempotent: moving an already-trashed segment into the bin again
+            # just returns its current representation.
+            log.info("segment %d was already in the recycle bin", number)
+        else:
+            log.info("segment %d moved to the recycle bin", number)
+        self.notify_worker()
+        return self.get_segment(number)
+
+    def restore_segment(self, number: int) -> dict[str, Any]:
+        """Bring a trashed segment back under its original number.
+
+        If the dictionary recorded on the segment is no longer the active one,
+        the segment is re-queued for recompression instead of being silently
+        kept on the stale version.
+        """
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM segments WHERE number = ?", (number,)
+            ).fetchone()
+            if not row:
+                raise NotFoundError("segment not found")
+            if row["trashed_at"] is None:
+                raise ConflictError(
+                    "segment is not in the recycle bin",
+                    code="segment_not_trashed",
+                    details={"segment": number},
+                )
+            active = self._active_dictionary(conn)
+            active_id = active["id"] if active else None
+            needs_recompression = row["dictionary_id"] != active_id
+            if needs_recompression:
+                conn.execute(
+                    """
+                    UPDATE segments
+                       SET trashed_at = NULL,
+                           recompress_state = 'pending',
+                           recompress_token = NULL,
+                           recompress_attempts = 0,
+                           recompress_next_at = 0,
+                           recompress_error = NULL
+                     WHERE number = ?
+                    """,
+                    (number,),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE segments
+                       SET trashed_at = NULL,
+                           recompress_state = NULL,
+                           recompress_token = NULL,
+                           recompress_attempts = 0,
+                           recompress_next_at = 0,
+                           recompress_error = NULL
+                     WHERE number = ?
+                    """,
+                    (number,),
+                )
+        if needs_recompression:
+            log.info(
+                "segment %d restored and re-queued: dictionary %s is no longer active",
+                number,
+                row["dictionary_id"],
+            )
+        else:
+            log.info("segment %d restored from the recycle bin", number)
+        self.notify_worker()
+        return self.get_segment(number)
+
+    def purge_segment(self, number: int) -> None:
+        """Permanently delete a trashed segment and its blob.
+
+        The blob is only unlinked after the metadata commit, so a crash in
+        between leaves an unreferenced file that startup orphan cleanup
+        reclaims; the segment itself stays unreadable after a restart.
+        """
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT blob_name, trashed_at FROM segments WHERE number = ?",
+                (number,),
+            ).fetchone()
+            if not row:
+                raise NotFoundError("segment not found")
+            if row["trashed_at"] is None:
+                raise ConflictError(
+                    "refusing to purge a segment that is not in the recycle bin; "
+                    "move it to the recycle bin first",
+                    code="segment_not_trashed",
+                    details={"segment": number},
+                )
+            conn.execute("DELETE FROM segments WHERE number = ?", (number,))
+        storage.remove_quietly(self.blob_dir / row["blob_name"])
+        log.info("segment %d permanently purged from the recycle bin", number)
+
+    def list_trash(self, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        limit = max(1, min(int(limit), SEGMENT_LIMIT_MAX))
+        offset = max(0, int(offset))
+        total = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM segments WHERE trashed_at IS NOT NULL"
+        )["n"]
+        rows = self.db.query_all(
+            self._segment_query()
+            + " WHERE s.trashed_at IS NOT NULL ORDER BY s.trashed_at DESC, s.number DESC"
+            " LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+        return {
+            "items": [self._segment_row(row) for row in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
     # ---------------------------------------------------------------- ingestion
 
@@ -696,9 +892,12 @@ class ArchiveService:
     def list_segments(self, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         limit = max(1, min(int(limit), SEGMENT_LIMIT_MAX))
         offset = max(0, int(offset))
-        total = self.db.query_one("SELECT COUNT(*) AS n FROM segments")["n"]
+        total = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM segments WHERE trashed_at IS NULL"
+        )["n"]
         rows = self.db.query_all(
-            self._segment_query() + " ORDER BY s.number DESC LIMIT ? OFFSET ?",
+            self._segment_query()
+            + " WHERE s.trashed_at IS NULL ORDER BY s.number DESC LIMIT ? OFFSET ?",
             (limit, offset),
         )
         return {
@@ -726,6 +925,8 @@ class ArchiveService:
             "recompress_state": state,
             "recompress_attempts": row["recompress_attempts"],
             "recompress_error": row["recompress_error"],
+            "trashed_at": row["trashed_at"],
+            "in_trash": row["trashed_at"] is not None,
         }
 
     def spool_segment(self, number: int) -> tuple[dict[str, Any], Path]:
@@ -742,6 +943,10 @@ class ArchiveService:
             row = self.db.query_one(self._segment_query() + " WHERE s.number = ?", (number,))
             if not row:
                 raise NotFoundError("segment not found")
+            if row["trashed_at"] is not None:
+                # New downloads must be refused while the segment is in the
+                # recycle bin; only restore() makes it readable again.
+                raise SegmentInTrashError(number)
             dictionary: Optional[bytes] = None
             if row["dictionary_id"]:
                 try:
@@ -792,7 +997,9 @@ class ArchiveService:
                     """
                     SELECT COALESCE(recompress_state, 'current') AS state,
                            COUNT(*) AS n
-                      FROM segments GROUP BY COALESCE(recompress_state, 'current')
+                      FROM segments
+                     WHERE trashed_at IS NULL
+                     GROUP BY COALESCE(recompress_state, 'current')
                     """
                 )
             }
@@ -802,13 +1009,24 @@ class ArchiveService:
                        COALESCE(SUM(original_size), 0) AS original_bytes,
                        COALESCE(SUM(compressed_size), 0) AS stored_bytes
                   FROM segments
+                 WHERE trashed_at IS NULL
+                """
+            ).fetchone()
+            trashed = conn.execute(
+                """
+                SELECT COUNT(*) AS n,
+                       COALESCE(SUM(original_size), 0) AS original_bytes,
+                       COALESCE(SUM(compressed_size), 0) AS stored_bytes
+                  FROM segments
+                 WHERE trashed_at IS NOT NULL
                 """
             ).fetchone()
             if active:
                 backlog = conn.execute(
                     """
                     SELECT COUNT(*) AS n FROM segments
-                     WHERE (dictionary_id IS NULL OR dictionary_id != ?)
+                     WHERE trashed_at IS NULL
+                       AND (dictionary_id IS NULL OR dictionary_id != ?)
                        AND (recompress_state IS NULL OR recompress_state != 'failed')
                     """,
                     (active["id"],),
@@ -819,7 +1037,7 @@ class ArchiveService:
                 """
                 SELECT s.number, s.recompress_error, s.created_at
                   FROM segments s
-                 WHERE s.recompress_error IS NOT NULL
+                 WHERE s.recompress_error IS NOT NULL AND s.trashed_at IS NULL
                  ORDER BY s.number DESC LIMIT 1
                 """
             ).fetchone()
@@ -832,6 +1050,11 @@ class ArchiveService:
             "segments": totals["segments"],
             "original_bytes": totals["original_bytes"],
             "stored_bytes": totals["stored_bytes"],
+            "trash": {
+                "segments": trashed["n"],
+                "original_bytes": trashed["original_bytes"],
+                "stored_bytes": trashed["stored_bytes"],
+            },
             "backlog": backlog,
             "states": {
                 "pending": counts.get("pending", 0),
@@ -860,10 +1083,17 @@ class ArchiveService:
         with self.db.write() as conn:
             if number is not None:
                 row = conn.execute(
-                    "SELECT number FROM segments WHERE number = ?", (number,)
+                    "SELECT number, trashed_at FROM segments WHERE number = ?",
+                    (number,),
                 ).fetchone()
                 if not row:
                     raise NotFoundError("segment not found")
+                if row["trashed_at"] is not None:
+                    raise ConflictError(
+                        "segment is in the recycle bin; restore it before retrying",
+                        code="segment_in_trash",
+                        details={"segment": number},
+                    )
                 cur = conn.execute(
                     """
                     UPDATE segments
@@ -871,6 +1101,7 @@ class ArchiveService:
                            recompress_attempts = 0, recompress_next_at = 0,
                            recompress_error = NULL
                      WHERE number = ? AND recompress_state != 'running'
+                       AND trashed_at IS NULL
                     """,
                     (number,),
                 )
@@ -882,6 +1113,7 @@ class ArchiveService:
                            recompress_attempts = 0, recompress_next_at = 0,
                            recompress_error = NULL
                      WHERE recompress_state IN ('pending', 'failed')
+                       AND trashed_at IS NULL
                     """
                 )
         self.notify_worker()

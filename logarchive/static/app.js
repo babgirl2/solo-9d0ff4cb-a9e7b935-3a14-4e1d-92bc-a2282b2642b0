@@ -96,6 +96,11 @@ function renderStatus(status) {
     : "所有段以无字典模式压缩";
   $("m-segments").textContent = String(status.segments);
   $("m-bytes").textContent = `原始 ${fmtBytes(status.original_bytes)} · 存储 ${fmtBytes(status.stored_bytes)}`;
+  const trash = status.trash || { segments: 0, original_bytes: 0, stored_bytes: 0 };
+  $("m-trash").textContent = String(trash.segments);
+  $("m-trash-bytes").textContent =
+    `原始 ${fmtBytes(trash.original_bytes)} · 存储 ${fmtBytes(trash.stored_bytes)}`;
+  $("trash-count-badge").textContent = String(trash.segments);
   $("m-backlog").textContent = String(status.backlog);
   $("m-states").textContent = `待处理 ${status.states.pending} · 失败 ${status.states.failed}`;
 
@@ -298,6 +303,13 @@ function renderSegments(data) {
     link.setAttribute("download", seg.filename);
     actions.appendChild(link);
 
+    const trashBtn = document.createElement("button");
+    trashBtn.className = "small danger";
+    trashBtn.textContent = "移入回收站";
+    trashBtn.style.marginLeft = "6px";
+    trashBtn.addEventListener("click", () => trashSegment(seg.number, seg.filename));
+    actions.appendChild(trashBtn);
+
     tr.append(num, filename, origSize, compSize, dict, stateCell, created, actions);
     tbody.appendChild(tr);
   }
@@ -331,9 +343,127 @@ async function retrySegment(number) {
   }
 }
 
+/* --------------------------------------------------------------- recycle bin */
+
+function renderTrash(data) {
+  const tbody = $("trash-table").querySelector("tbody");
+  tbody.replaceChildren();
+  if (!data.items.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 7;
+    td.className = "hint";
+    td.textContent = "回收站为空。";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const seg of data.items) {
+    const tr = document.createElement("tr");
+
+    const num = document.createElement("td");
+    num.className = "mono nowrap";
+    num.textContent = `#${seg.number}`;
+
+    const filename = document.createElement("td");
+    filename.textContent = seg.filename;
+    filename.title = seg.filename;
+
+    const origSize = document.createElement("td");
+    origSize.textContent = fmtBytes(seg.original_size);
+    origSize.className = "nowrap";
+
+    const compSize = document.createElement("td");
+    compSize.textContent = fmtBytes(seg.compressed_size);
+    compSize.className = "nowrap";
+
+    const dict = document.createElement("td");
+    dict.textContent = seg.dictionary_name || "（无字典）";
+    dict.className = "nowrap";
+
+    const trashed = document.createElement("td");
+    trashed.textContent = fmtTime(seg.trashed_at);
+    trashed.className = "nowrap";
+
+    const actions = document.createElement("td");
+    actions.className = "nowrap";
+
+    const restoreBtn = document.createElement("button");
+    restoreBtn.className = "small";
+    restoreBtn.textContent = "恢复";
+    restoreBtn.addEventListener("click", () => restoreSegment(seg.number, seg.filename));
+    actions.appendChild(restoreBtn);
+
+    const purgeBtn = document.createElement("button");
+    purgeBtn.className = "small danger";
+    purgeBtn.textContent = "彻底删除";
+    purgeBtn.style.marginLeft = "6px";
+    purgeBtn.addEventListener("click", () => purgeSegment(seg.number, seg.filename));
+    actions.appendChild(purgeBtn);
+
+    tr.append(num, filename, origSize, compSize, dict, trashed, actions);
+    tbody.appendChild(tr);
+  }
+}
+
+async function loadTrash() {
+  const data = await api("/api/trash?limit=100&offset=0");
+  renderTrash(data);
+}
+
+async function trashSegment(number, filename) {
+  if (!confirm(`将段 #${number}（${filename}）移入回收站？\n\n移入后从常规列表消失，新发起的下载会被拒绝，后台重压暂停；可随时按原段号恢复。`)) {
+    return;
+  }
+  try {
+    const data = await api(`/api/segments/${number}/trash`, { method: "POST" });
+    const note = data.recompress_state === "pending"
+      ? "，恢复时将重新排队换版"
+      : "";
+    toast(`段 #${number} 已移入回收站${note}`, "ok");
+    await refreshAll();
+  } catch (error) {
+    toast(`移入回收站失败：${error.message}`, "err");
+  }
+}
+
+async function restoreSegment(number, filename) {
+  if (!confirm(`恢复段 #${number}（${filename}）？\n\n将按原段号回到常规列表并可立即下载；若所用字典已不是生效版本，会重新排队换版。`)) {
+    return;
+  }
+  try {
+    const data = await api(`/api/segments/${number}/restore`, { method: "POST" });
+    const note = data.recompress_state === "pending"
+      ? "；所用字典已换版，已重新排队重压"
+      : "";
+    toast(`段 #${number} 已恢复${note}`, "ok");
+    await refreshAll();
+  } catch (error) {
+    toast(`恢复失败：${error.message}`, "err");
+  }
+}
+
+async function purgeSegment(number, filename) {
+  if (!confirm(`彻底删除段 #${number}（${filename}）？\n\n此操作不可撤销：blob 与元数据都会删除，重启后仍然不可读，且段号不会被复用。请先确认不再需要。`)) {
+    return;
+  }
+  try {
+    await api(`/api/segments/${number}/trash`, { method: "DELETE" });
+    toast(`段 #${number} 已彻底删除`, "ok");
+    await refreshAll();
+  } catch (error) {
+    toast(`彻底删除失败：${error.message}`, "err");
+  }
+}
+
 async function refreshAll() {
   try {
-    const [status] = await Promise.all([api("/api/status"), loadDictionaries(), loadSegments()]);
+    const [status] = await Promise.all([
+      api("/api/status"),
+      loadDictionaries(),
+      loadSegments(),
+      loadTrash(),
+    ]);
     renderStatus(status);
   } catch (error) {
     toast(`刷新失败：${error.message}`, "err");
@@ -512,6 +642,7 @@ function bind() {
   });
 
   $("refresh-btn").addEventListener("click", refreshAll);
+  $("trash-refresh-btn").addEventListener("click", refreshAll);
   $("retry-failed").addEventListener("click", async () => {
     try {
       const result = await api("/api/recompression/retry", { method: "POST" });
@@ -536,16 +667,20 @@ function bind() {
   });
 
   let lastBacklog = null;
+  let lastTrash = null;
   setInterval(async () => {
     if (!$("auto-refresh").checked || document.hidden) return;
     const status = await refreshStatusOnly();
     if (!status) return;
     const backlog = status.states.pending + status.states.running;
-    const changed = backlog !== lastBacklog;
+    const trashCount = (status.trash && status.trash.segments) || 0;
+    const changed = backlog !== lastBacklog || trashCount !== lastTrash;
     lastBacklog = backlog;
+    lastTrash = trashCount;
     if (changed || status.states.failed > 0) {
       loadSegments().catch(() => {});
       loadDictionaries().catch(() => {});
+      loadTrash().catch(() => {});
     }
   }, 2500);
 }

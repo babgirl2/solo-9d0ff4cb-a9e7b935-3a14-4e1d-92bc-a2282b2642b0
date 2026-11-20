@@ -417,5 +417,115 @@ def restarted_db_upload(service: ArchiveService, name: str, data: bytes):
     return 201, {}, json.dumps(dictionary).encode()
 
 
+class RecycleBinHttpTests(HttpTestCase):
+    def test_trash_restore_purge_cycle_over_http(self) -> None:
+        _, _, body = self.upload_dictionary("v1", DICT_V1, activate=True)
+        v1 = json.loads(body)
+        status, _, body = self.upload_segment("keep.log", SAMPLE)
+        self.assertEqual(status, 201)
+        number = json.loads(body)["number"]
+
+        # Move into the recycle bin.
+        status, _, body = self.request("POST", f"/api/segments/{number}/trash")
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)["in_trash"])
+
+        # It is gone from the regular list but present in /api/trash.
+        status, payload = self.get_json("/api/segments")
+        self.assertEqual(payload["total"], 0)
+        status, payload = self.get_json("/api/trash")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["items"][0]["number"], number)
+
+        # New downloads are refused with 409 segment_in_trash.
+        status, _, body = self.request("GET", f"/api/segments/{number}/download")
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["error"]["code"], "segment_in_trash")
+        status, _, _ = self.request("HEAD", f"/api/segments/{number}/download")
+        self.assertEqual(status, 409)
+
+        # Metadata remains readable while trashed.
+        status, payload = self.get_json(f"/api/segments/{number}")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["in_trash"])
+
+        # Restore: same number, same bytes.
+        status, _, body = self.request("POST", f"/api/segments/{number}/restore")
+        self.assertEqual(status, 200, body)
+        restored = json.loads(body)
+        self.assertFalse(restored["in_trash"])
+        status, _, body = self.request("GET", f"/api/segments/{number}/download")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, SAMPLE)
+
+        # Purge requires trashing first, then deletes for good.
+        status, _, body = self.request("DELETE", f"/api/segments/{number}/trash")
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["error"]["code"], "segment_not_trashed")
+        status, _, _ = self.request("POST", f"/api/segments/{number}/trash")
+        self.assertEqual(status, 200)
+        status, _, _ = self.request("DELETE", f"/api/segments/{number}/trash")
+        self.assertEqual(status, 204)
+        status, _, body = self.request("GET", f"/api/segments/{number}/download")
+        self.assertEqual(status, 404)
+        status, payload = self.get_json("/api/trash")
+        self.assertEqual(payload["total"], 0)
+
+    def test_restore_requeues_when_dictionary_changed(self) -> None:
+        _, _, body = self.upload_dictionary("v1", DICT_V1, activate=True)
+        v1 = json.loads(body)
+        _, _, body = self.upload_dictionary("v2", DICT_V2, activate=False)
+        v2 = json.loads(body)
+        status, _, body = self.upload_segment("switch.log", SAMPLE)
+        number = json.loads(body)["number"]
+
+        status, _, _ = self.request("POST", f"/api/segments/{number}/trash")
+        self.assertEqual(status, 200)
+        self.activate(v2["id"])
+        status, _, body = self.request("POST", f"/api/segments/{number}/restore")
+        self.assertEqual(status, 200)
+        restored = json.loads(body)
+        self.assertEqual(restored["recompress_state"], "pending")
+        self.assertEqual(restored["dictionary_id"], v1["id"])
+
+        self.assertEqual(self.service.run_recompression_once(limit=5), 1)
+        status, _, body = self.request("GET", f"/api/segments/{number}/download")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, SAMPLE)
+
+    def test_trash_keeps_dictionary_delete_blocked(self) -> None:
+        _, _, body = self.upload_dictionary("v1", DICT_V1, activate=True)
+        v1 = json.loads(body)
+        _, _, body = self.upload_segment("dep.log", SAMPLE)
+        number = json.loads(body)["number"]
+        # Activate v2 so v1 is no longer the active dictionary.
+        self.upload_dictionary("v2", DICT_V2, activate=True)
+        self.request("POST", f"/api/segments/{number}/trash")
+
+        status, _, body = self.request("DELETE", f"/api/dictionaries/{v1['id']}")
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["error"]["code"], "dictionary_in_use")
+
+    def test_unknown_segment_trash_routes_404(self) -> None:
+        status, _, body = self.request("POST", "/api/segments/4242/trash")
+        self.assertEqual(status, 404)
+        status, _, body = self.request("POST", "/api/segments/4242/restore")
+        self.assertEqual(status, 404)
+        status, _, body = self.request("DELETE", "/api/segments/4242/trash")
+        self.assertEqual(status, 404)
+
+    def test_status_reports_trash_totals(self) -> None:
+        _, _, body = self.upload_segment("one.log", SAMPLE)
+        first = json.loads(body)["number"]
+        self.upload_segment("two.log", SAMPLE + b"z")
+        self.request("POST", f"/api/segments/{first}/trash")
+        status, payload = self.get_json("/api/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["segments"], 1)
+        self.assertEqual(payload["trash"]["segments"], 1)
+        self.assertEqual(payload["trash"]["original_bytes"], len(SAMPLE))
+
+
 if __name__ == "__main__":
     unittest.main()

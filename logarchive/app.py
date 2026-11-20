@@ -21,6 +21,7 @@ from .archive import (
     ArchiveService,
     ConflictError,
     NotFoundError,
+    SegmentInTrashError,
     ValidationError,
 )
 from .config import Config
@@ -33,6 +34,8 @@ MAX_DICTIONARY_UPLOAD = 64 * 1024  # small envelope around the 32 KiB limit
 
 SEGMENT_PATH = re.compile(r"^/api/segments/(\d+)$")
 SEGMENT_DOWNLOAD_PATH = re.compile(r"^/api/segments/(\d+)/download$")
+SEGMENT_TRASH_PATH = re.compile(r"^/api/segments/(\d+)/trash$")
+SEGMENT_RESTORE_PATH = re.compile(r"^/api/segments/(\d+)/restore$")
 DICTIONARY_ACTIVATE_PATH = re.compile(r"^/api/dictionaries/([0-9a-f]{32})/activate$")
 DICTIONARY_PATH = re.compile(r"^/api/dictionaries/([0-9a-f]{32})$")
 
@@ -204,6 +207,13 @@ class Handler(BaseHTTPRequestHandler):
                         HTTPStatus.OK, self.service.list_segments(limit, offset)
                     )
                     return
+                if path == "/api/trash":
+                    limit = self._int_param(query, "limit", SEGMENT_LIMIT_DEFAULT)
+                    offset = self._int_param(query, "offset", 0)
+                    self._send_json(
+                        HTTPStatus.OK, self.service.list_trash(limit, offset)
+                    )
+                    return
                 match = SEGMENT_DOWNLOAD_PATH.match(path)
                 if match:
                     self._download(int(match.group(1)))
@@ -226,10 +236,29 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/segments":
                     self._upload_segment()
                     return
+                match = SEGMENT_TRASH_PATH.match(path)
+                if match:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        self.service.trash_segment(int(match.group(1))),
+                    )
+                    return
+                match = SEGMENT_RESTORE_PATH.match(path)
+                if match:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        self.service.restore_segment(int(match.group(1))),
+                    )
+                    return
                 if path == "/api/recompression/retry":
                     self._retry_recompression()
                     return
             elif method == "DELETE":
+                match = SEGMENT_TRASH_PATH.match(path)
+                if match:
+                    self.service.purge_segment(int(match.group(1)))
+                    self._send_empty(HTTPStatus.NO_CONTENT)
+                    return
                 match = DICTIONARY_PATH.match(path)
                 if match:
                     self.service.delete_dictionary(match.group(1))
@@ -445,6 +474,8 @@ class Handler(BaseHTTPRequestHandler):
             # Metadata is enough for a HEAD: avoid decompressing a possibly
             # large segment just to answer with headers.
             row = self.service.get_segment(number)
+            if row["in_trash"]:
+                raise SegmentInTrashError(number)
             self._download_headers(row, int(row["original_size"]))
             return
         row, temp_path = self.service.spool_segment(number)

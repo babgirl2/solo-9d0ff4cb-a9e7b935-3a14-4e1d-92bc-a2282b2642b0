@@ -41,6 +41,16 @@ CREATE INDEX IF NOT EXISTS segments_recompress
     ON segments(recompress_state, recompress_next_at);
 """
 
+# Columns added after the first release, applied to pre-existing databases.
+# Each entry: (column to detect, statements that bring the schema up to date).
+MIGRATIONS = (
+    (
+        "trashed_at",
+        "ALTER TABLE segments ADD COLUMN trashed_at TEXT",
+        "CREATE INDEX IF NOT EXISTS segments_trashed ON segments(trashed_at)",
+    ),
+)
+
 
 class Database:
     def __init__(self, path: Path):
@@ -65,6 +75,14 @@ class Database:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = FULL")
             conn.executescript(SCHEMA)
+            existing = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(segments)").fetchall()
+            }
+            for column, *statements in MIGRATIONS:
+                if column not in existing:
+                    for statement in statements:
+                        conn.execute(statement)
         finally:
             conn.close()
 
